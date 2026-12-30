@@ -126,8 +126,9 @@ impl Ext4 {
     /// # Returns
     /// * `Result<Vec<u8>>` - The data read from the file.
     pub fn ext4_file_read(&self, ino: u64, size: u32, offset: i64) -> Result<Vec<u8>> {
+        let offset = file_offset(offset)?;
         let mut data = vec![0u8; size as usize];
-        let read_size = self.read_at(ino as u32, offset as usize, &mut data)?;
+        let read_size = self.read_at_u64(ino as u32, offset, &mut data)?;
         let r = data[..read_size].to_vec();
         Ok(r)
     }
@@ -144,7 +145,14 @@ impl Ext4 {
     /// # Returns
     /// * `Result<usize>` - The number of bytes written to the file.
     pub fn ext4_file_write(&self, ino: u64, offset: i64, data: &[u8]) -> Result<usize> {
-        let write_size = self.write_at(ino as u32, offset as usize, data)?;
+        let write_size = self.write_at_u64(ino as u32, file_offset(offset)?, data)?;
         Ok(write_size)
+    }
+}
+
+pub(crate) fn file_offset(offset: i64) -> Result<u64> {
+    match u64::try_from(offset) {
+        Ok(offset) => Ok(offset),
+        Err(_) => return_errno_with_message!(Errno::EINVAL, "Negative file offset"),
     }
 }

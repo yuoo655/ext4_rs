@@ -57,7 +57,7 @@ pub struct Ext4DirEntryTail {
 
 pub struct Ext4DirSearchResult {
     pub dentry: Ext4DirEntry,
-    pub pblock_id: usize,   // disk block id
+    pub pblock_id: u64,     // disk block id
     pub offset: usize,      // offset in block
     pub prev_offset: usize, //prev direntry offset
 }

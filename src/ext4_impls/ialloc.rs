@@ -24,7 +24,7 @@ impl Ext4 {
 
                 let mut raw_data = self
                     .block_device
-                    .read_offset(inode_bitmap_block as usize * BLOCK_SIZE);
+                    .read_offset_u64(block_byte_offset(inode_bitmap_block));
 
                 let inodes_in_bg = super_block.get_inodes_in_group_cnt(bgid);
 
@@ -37,7 +37,7 @@ impl Ext4 {
 
                 // update bitmap in disk
                 self.block_device
-                    .write_offset(inode_bitmap_block as usize * BLOCK_SIZE, bitmap_data);
+                    .write_offset_u64(block_byte_offset(inode_bitmap_block), bitmap_data);
 
                 bg.set_block_group_ialloc_bitmap_csum(&super_block, bitmap_data);
 
@@ -89,7 +89,7 @@ impl Ext4 {
         let inode_bitmap_block = bg.get_inode_bitmap_block(&self.super_block);
         let mut bitmap_data = self
             .block_device
-            .read_offset(inode_bitmap_block as usize * BLOCK_SIZE);
+            .read_offset_u64(block_byte_offset(inode_bitmap_block));
 
         // Find index within group and clear bit
         let index_in_group = self.inode_to_bgidx(index);
@@ -98,7 +98,7 @@ impl Ext4 {
         // Set new checksum after modification
         // update bitmap in disk
         self.block_device
-            .write_offset(inode_bitmap_block as usize * BLOCK_SIZE, &bitmap_data);
+            .write_offset_u64(block_byte_offset(inode_bitmap_block), &bitmap_data);
         bg.set_block_group_ialloc_bitmap_csum(&super_block, &bitmap_data);
 
         // Update free inodes count in block group

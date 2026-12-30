@@ -111,8 +111,10 @@ impl Ext4 {
     /// Read symbolic link.
     fn fuse_readlink(&mut self, ino: u64) -> Result<Vec<u8>> {
         let inode_ref = self.get_inode_ref(ino as u32);
-        let file_size = inode_ref.inode.size();
-        let mut read_buf = vec![0; file_size as usize];
+        let Ok(file_size) = usize::try_from(inode_ref.inode.size()) else {
+            return_errno_with_message!(Errno::EFBIG, "Link size does not fit memory");
+        };
+        let mut read_buf = vec![0; file_size];
         let read_size = self.read_at(ino as u32, 0, &mut read_buf)?;
         Ok(read_buf)
     }
@@ -335,8 +337,9 @@ impl Ext4 {
         flags: i32,
         lock_owner: Option<u64>,
     ) -> Result<Vec<u8>> {
+        let offset = crate::simple_interface::file_offset(offset)?;
         let mut data = vec![0u8; size as usize];
-        let read_size = self.read_at(ino as u32, offset as usize, &mut data)?;
+        let read_size = self.read_at_u64(ino as u32, offset, &mut data)?;
         let r = data[..read_size].to_vec();
         Ok(r)
     }
@@ -363,7 +366,8 @@ impl Ext4 {
         flags: i32,
         lock_owner: Option<u64>,
     ) -> Result<usize> {
-        let write_size = self.write_at(ino as u32, offset as usize, data)?;
+        let offset = crate::simple_interface::file_offset(offset)?;
+        let write_size = self.write_at_u64(ino as u32, offset, data)?;
         Ok(write_size)
     }
 

@@ -18,3 +18,6 @@ pub mod simple_interface;
 
 pub use fuse_interface::*;
 pub use simple_interface::*;
+
+#[cfg(test)]
+mod disk_offset_tests;

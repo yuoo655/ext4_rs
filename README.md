@@ -57,12 +57,26 @@ cargo run ./foo/
 
 ## impl BlockDevice Trait
 
+Device offsets are filesystem-relative byte positions, not indexes into a memory buffer.
+Existing `usize` implementations still work for ranges they can represent. To support
+larger images on 32-bit targets, override both `u64` methods as shown below. The default
+implementations panic for out-of-range requests rather than truncating them. Use
+`Ext4::read_at_u64` and `Ext4::write_at_u64` for large offsets within a file.
+
 ```rust
 #[derive(Debug)]
 pub struct Disk {}
 
 impl BlockDevice for Disk {
     fn read_offset(&self, offset: usize) -> Vec<u8> {
+        self.read_offset_u64(offset as u64)
+    }
+
+    fn write_offset(&self, offset: usize, data: &[u8]) {
+        self.write_offset_u64(offset as u64, data);
+    }
+
+    fn read_offset_u64(&self, offset: u64) -> Vec<u8> {
         use std::fs::OpenOptions;
         use std::io::{Read, Seek};
         let mut file = OpenOptions::new()
@@ -70,14 +84,14 @@ impl BlockDevice for Disk {
             .write(true)
             .open("ex4.img")
             .unwrap();
-        let mut buf = vec![0u8; BLOCK_SIZE as usize];
-        let _r = file.seek(std::io::SeekFrom::Start(offset as u64));
-        let _r = file.read_exact(&mut buf);
+        let mut buf = vec![0u8; BLOCK_SIZE];
+        file.seek(std::io::SeekFrom::Start(offset)).unwrap();
+        file.read_exact(&mut buf).unwrap();
 
         buf
     }
 
-    fn write_offset(&self, offset: usize, data: &[u8]) {
+    fn write_offset_u64(&self, offset: u64, data: &[u8]) {
         use std::fs::OpenOptions;
         use std::io::{Seek, Write};
         let mut file = OpenOptions::new()
@@ -86,8 +100,8 @@ impl BlockDevice for Disk {
             .open("ex4.img")
             .unwrap();
 
-        let _r = file.seek(std::io::SeekFrom::Start(offset as u64));
-        let _r = file.write_all(&data);
+        file.seek(std::io::SeekFrom::Start(offset)).unwrap();
+        file.write_all(data).unwrap();
     }
 }
 

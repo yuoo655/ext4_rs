@@ -33,38 +33,39 @@ impl Ext4 {
             let index_pos = node.binsearch_idx(lblock);
             if let Some(pos) = index_pos {
                 let index = node.get_index(pos)?;
-                let next_block = index.leaf_lo;
+                let next_block = index.get_pblock();
 
                 search_path.path.push(ExtentPathNode {
                     header: node.header,
                     index: Some(index),
                     extent: None,
                     position: pos,
-                    pblock: next_block as u64,
+                    pblock: next_block,
                     pblock_of_node,
                 });
 
-                let next_block = search_path.path.last().unwrap().index.unwrap().leaf_lo;
                 let mut next_data = self
                     .block_device
-                    .read_offset(next_block as usize * BLOCK_SIZE);
+                    .read_offset_u64(block_byte_offset(next_block));
                 node = ExtentNode::load_from_data_mut(&mut next_data, false)?;
                 depth -= 1;
                 search_path.depth += 1;
-                pblock_of_node = next_block as usize;
+                pblock_of_node = next_block;
             } else {
                 return_errno_with_message!(Errno::ENOENT, "Extentindex not found");
             }
         }
 
         // Handle the case where depth is 0
-        if let Some((extent, pos)) = node.binsearch_extent(lblock) {
+        if let Some((extent, pos)) = node.extent_candidate(lblock) {
             search_path.path.push(ExtentPathNode {
                 header: node.header,
                 index: None,
                 extent: Some(extent),
                 position: pos,
-                pblock: lblock as u64 - extent.get_first_block() as u64 + extent.get_pblock(),
+                pblock: lblock
+                    .checked_sub(extent.get_first_block())
+                    .map_or(0, |delta| extent.get_pblock() + u64::from(delta)),
                 pblock_of_node,
             });
             search_path.maxdepth = node.header.depth;
@@ -207,7 +208,7 @@ impl Ext4 {
     fn get_extent_from_node(&self, node: &ExtentPathNode, pos: usize) -> Result<Ext4Extent> {
         let data = self
             .block_device
-            .read_offset(node.pblock as usize * BLOCK_SIZE);
+            .read_offset_u64(block_byte_offset(node.pblock));
         let extent_node = ExtentNode::load_from_data(&data, false).unwrap();
 
         match extent_node.get_extent(pos) {
@@ -220,7 +221,7 @@ impl Ext4 {
     fn get_index_from_node(&self, node: &ExtentPathNode, pos: usize) -> Result<Ext4ExtentIndex> {
         let data = self
             .block_device
-            .read_offset(node.pblock as usize * BLOCK_SIZE);
+            .read_offset_u64(block_byte_offset(node.pblock));
         let extent_node = ExtentNode::load_from_data(&data, false).unwrap();
 
         extent_node.get_index(pos)
@@ -329,7 +330,7 @@ impl Ext4 {
             let block = node.pblock_of_node;
             let new_ex_offset = core::mem::size_of::<Ext4ExtentHeader>()
                 + core::mem::size_of::<Ext4Extent>() * (node.position);
-            let mut ext4block = Block::load(&self.block_device, block * BLOCK_SIZE);
+            let mut ext4block = Block::load_u64(&self.block_device, block_byte_offset(block));
             let left_ext: &mut Ext4Extent = ext4block.read_offset_as_mut(new_ex_offset);
 
             let unwritten = left_ext.is_unwritten();
@@ -446,7 +447,7 @@ impl Ext4 {
 
             // load block
             let node_block = node.pblock_of_node;
-            let mut ext4block = Block::load(&self.block_device, node_block * BLOCK_SIZE);
+            let mut ext4block = Block::load_u64(&self.block_device, block_byte_offset(node_block));
             let new_ex_offset = core::mem::size_of::<Ext4ExtentHeader>()
                 + core::mem::size_of::<Ext4Extent>() * (node.position + 1);
 
@@ -561,7 +562,7 @@ impl Ext4 {
         log::info!("[ext_grow_indepth] Allocated new block: {}", new_block);
 
         // Load new block
-        let mut new_ext4block = Block::load(&self.block_device, new_block as usize * BLOCK_SIZE);
+        let mut new_ext4block = Block::load_u64(&self.block_device, block_byte_offset(new_block));
         log::info!("[ext_grow_indepth] Loaded new block");
 
         // Clear new block to ensure no garbage data
@@ -623,7 +624,7 @@ impl Ext4 {
         // Set checksum for the new extent block
         new_ext4block.sync_blk_to_disk(&self.block_device);
         // Set the checksum for the new extent block
-        if let Err(e) = self.set_extent_block_checksum(inode_ref, new_block as usize) {
+        if let Err(e) = self.set_extent_block_checksum(inode_ref, new_block) {
             log::warn!(
                 "[ext_grow_indepth] Failed to set extent block checksum: {:?}",
                 e
@@ -734,7 +735,7 @@ impl Ext4 {
             let unwritten = ex.is_unwritten();
             let ee_block = ex.first_block;
             let block_count = ex.block_count;
-            let newblock = to + 1 - ee_block + ex.get_pblock() as u32;
+            let newblock = ex.get_pblock() + (u64::from(to) + 1 - u64::from(ee_block));
             ex.block_count = from as u16 - ee_block as u16;
 
             if unwritten {
@@ -742,8 +743,7 @@ impl Ext4 {
             }
             newex.first_block = to + 1;
             newex.block_count = (ee_block + block_count as u32 - 1 - to) as u16;
-            newex.start_lo = newblock;
-            newex.start_hi = ((newblock as u64) >> 32) as u16;
+            newex.store_pblock(newblock);
 
             self.insert_extent(inode_ref, &mut newex)?;
 
@@ -802,7 +802,7 @@ impl Ext4 {
                     i -= 1;
                     continue;
                 }
-                let ext4block = Block::load(&self.block_device, node_pblock * BLOCK_SIZE);
+                let ext4block = Block::load_u64(&self.block_device, block_byte_offset(node_pblock));
 
                 let header = search_path.path[i as usize].header;
                 let entries_count = header.entries_count;
@@ -922,13 +922,13 @@ impl Ext4 {
         //     Current loaded node
 
         // load node data
-        let node_disk_pos = path.path[depth as usize].pblock_of_node * BLOCK_SIZE;
+        let node_disk_pos = block_byte_offset(path.path[depth as usize].pblock_of_node);
 
         let mut ext4block = if node_disk_pos == 0 {
             // we are at root
             Block::load_inode_root_block(&inode_ref.inode.block)
         } else {
-            Block::load(&self.block_device, node_disk_pos)
+            Block::load_u64(&self.block_device, node_disk_pos)
         };
 
         // depth 2 (leaf nodes)
@@ -1113,11 +1113,11 @@ impl Ext4 {
         let leaf_block = path.path[i].index.unwrap().get_pblock();
 
         let node_pblock = path.path[i].pblock_of_node;
-        let node_disk_pos = node_pblock * BLOCK_SIZE;
+        let node_disk_pos = block_byte_offset(node_pblock);
         let mut ext4block = if node_disk_pos == 0 {
             Block::load_inode_root_block(&inode_ref.inode.block)
         } else {
-            Block::load(&self.block_device, node_disk_pos)
+            Block::load_u64(&self.block_device, node_disk_pos)
         };
 
         // If current index is not the last one, move subsequent indexes forward
@@ -1243,8 +1243,8 @@ impl Ext4 {
     ) {
         let len = to - from + 1;
         let num = from - ex.first_block;
-        let start: u32 = ex.get_pblock() as u32 + num;
-        self.balloc_free_blocks(inode_ref, start as _, len);
+        let start = ex.get_pblock() + u64::from(num);
+        self.balloc_free_blocks(inode_ref, start, len);
     }
 
     pub fn more_to_rm(&self, path: &ExtentPathNode, to: u32) -> bool {
@@ -1263,8 +1263,8 @@ impl Ext4 {
         // Check if index is out of bounds
         if let Some(index) = path.index {
             let last_index_pos = header.entries_count as usize - 1;
-            let node_disk_pos = path.pblock_of_node * BLOCK_SIZE;
-            let ext4block = Block::load(&self.block_device, node_disk_pos);
+            let node_disk_pos = block_byte_offset(path.pblock_of_node);
+            let ext4block = Block::load_u64(&self.block_device, node_disk_pos);
             let last_index: Ext4ExtentIndex =
                 ext4block.read_offset_as(size_of::<Ext4ExtentIndex>() * last_index_pos);
 
@@ -1284,7 +1284,7 @@ impl Ext4 {
 
 impl Ext4 {
     /// Calculate and set the extent block checksum in the extent tail
-    fn set_extent_block_checksum(&self, inode_ref: &Ext4InodeRef, block_addr: usize) -> Result<()> {
+    fn set_extent_block_checksum(&self, inode_ref: &Ext4InodeRef, block_addr: u64) -> Result<()> {
         // Check if metadata checksums are enabled in the filesystem
         let features_ro_compat = self.super_block.features_read_only;
         // EXT4_FEATURE_RO_COMPAT_METADATA_CSUM is typically 0x400
@@ -1295,7 +1295,7 @@ impl Ext4 {
         }
 
         // Load the extent block
-        let mut ext4block = Block::load(&self.block_device, block_addr * BLOCK_SIZE);
+        let mut ext4block = Block::load_u64(&self.block_device, block_byte_offset(block_addr));
 
         // Get the extent header
         let header = ext4block.read_offset_as::<Ext4ExtentHeader>(0);
@@ -1312,8 +1312,7 @@ impl Ext4 {
         let data_for_checksum = ext4block.data[..tail_offset].to_vec();
 
         // Calculate checksum
-        let checksum =
-            self.calculate_extent_block_checksum(inode_ref, &data_for_checksum, block_addr);
+        let checksum = self.calculate_extent_block_checksum(inode_ref, &data_for_checksum);
 
         // Get a mutable reference to the tail
         let tail: &mut Ext4ExtentTail = ext4block.read_offset_as_mut(tail_offset);
@@ -1328,12 +1327,7 @@ impl Ext4 {
     }
 
     /// Calculate the checksum for an extent block
-    fn calculate_extent_block_checksum(
-        &self,
-        inode_ref: &Ext4InodeRef,
-        data: &[u8],
-        block_addr: usize,
-    ) -> u32 {
+    fn calculate_extent_block_checksum(&self, inode_ref: &Ext4InodeRef, data: &[u8]) -> u32 {
         let mut checksum = 0;
 
         // If metadata checksums are not enabled, return 0

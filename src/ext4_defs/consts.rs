@@ -39,7 +39,7 @@ pub const SUPERBLOCK_OFFSET: usize = 1024;
 pub const EXT4_SUPERBLOCK_OS_HURD: u32 = 1;
 
 /// File
-pub const EXT4_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024; // 16TB
+pub const EXT4_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 
 /// libc file open flags
 pub const O_ACCMODE: i32 = 0o0003;
