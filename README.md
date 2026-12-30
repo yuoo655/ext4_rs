@@ -64,16 +64,25 @@ filesystem-relative `u64` byte offsets. Then use `CheckedExt4::open(device)` and
 from the device are returned as `CheckedError::Io(error)`. Reads stop at EOF and
 return zeros for filesystem holes and unwritten extents, not for failed I/O.
 
+Use `lookup_path("/local/tmp/mantos/fixture.bin")` to resolve an absolute path to
+an inode for `read_at`. Lookup accepts literal filename bytes (including non-UTF-8),
+rejects empty, `.` and `..` components, and never follows symlinks. It supports
+linear extent-backed directories, not indexed directories, and bounds each lookup
+to a 4096-byte path and 4096 directory blocks in total.
+
 The checked API accepts clean, dynamic-revision ext4 with 4 KiB blocks and supported
 features. It validates the superblock and geometry on open and checks the metadata
-it traverses on access, including CRC32C when enabled. Clean journaled volumes can
-be read; dirty, recovery-required, and unsupported volumes are rejected. This is
-not a filesystem checker, a path/namespace API, or a journal implementation.
+it traverses on access, including CRC32C when enabled. Legacy `uninit_bg` volumes
+(including the Android DATA feature set) use CRC16 group descriptors instead;
+uninitialized inode groups are not read, and this feature doesn't checksum file
+data, inode bitmaps, or directory blocks. Clean journaled volumes can be read;
+dirty, recovery-required, and unsupported volumes are rejected. This is not a
+filesystem checker or a journal implementation.
 
 To overwrite existing data, also implement `WritableBlockDevice` and explicitly
 use `CheckedExt4::open_writable(device)`. Writes require a clean, consistent,
-non-journaled volume with metadata checksums and exclusive access to its backing
-storage. `write_at(inode, offset, data)` only overwrites initialized extents within
+non-journaled volume with metadata checksums, without `uninit_bg`, and exclusive
+access to its backing storage. `write_at(inode, offset, data)` only overwrites initialized extents within
 EOF; it does not allocate, resize, change timestamps, or update metadata. It rejects
 immutable, append-only and set-ID files. Rejected ranges are checked before writes
 begin, but an I/O failure can leave a partial write. There is no rollback, crash

@@ -3,6 +3,35 @@ use crate::utils::*;
 
 use super::*;
 
+pub(crate) struct DirRecord<'a> {
+    pub inode: u32,
+    pub len: usize,
+    pub kind: u8,
+    pub name: &'a [u8],
+}
+
+impl<'a> DirRecord<'a> {
+    pub fn decode(bytes: &'a [u8], filetype: bool) -> Option<Self> {
+        let header = bytes.get(..8)?;
+        let inode = u32::from_le_bytes(header[..4].try_into().ok()?);
+        let len = usize::from(u16::from_le_bytes([header[4], header[5]]));
+        let (name_len, kind) = if filetype {
+            (usize::from(header[6]), header[7])
+        } else {
+            (usize::from(u16::from_le_bytes([header[6], header[7]])), 0)
+        };
+        if !(12..=bytes.len()).contains(&len) || len % 4 != 0 || name_len > 255 || name_len > len - 8 {
+            return None;
+        }
+        Some(Self {
+            inode,
+            len,
+            kind,
+            name: &bytes[8..8 + name_len],
+        })
+    }
+}
+
 bitflags! {
     #[derive(PartialEq, Eq)]
     pub struct DirEntryType: u8 {
@@ -115,6 +144,21 @@ impl<T> TryFrom<&[T]> for Ext4DirEntry {
 
 /// Directory entry implementation.
 impl Ext4DirEntry {
+    pub(crate) fn decode_legacy(bytes: &[u8]) -> Self {
+        let record = DirRecord::decode(bytes, true).expect("invalid directory record");
+        let mut entry = Self {
+            inode: record.inode,
+            entry_len: record.len as u16,
+            name_len: record.name.len() as u8,
+            inner: Ext4DirEnInternal {
+                inode_type: record.kind,
+            },
+            ..Self::default()
+        };
+        entry.name[..record.name.len()].copy_from_slice(record.name);
+        entry
+    }
+
     /// Check if the directory entry is unused.
     pub fn unused(&self) -> bool {
         self.inode == 0

@@ -9,11 +9,23 @@ use crate::{ext4_crc32c, EXT4_CRC32_INIT};
 const BLOCK: u64 = BLOCK_SIZE as u64;
 const LOGICAL_LIMIT: u64 = 1 << 32;
 const HAS_JOURNAL: u32 = 0x4;
+const FILETYPE: u32 = 0x2;
 const EXTENTS: u32 = 0x40;
 const BIT64: u32 = 0x80;
+const FLEX_BG: u32 = 0x200;
 const CSUM_SEED: u32 = 0x2000;
+const GDT_CSUM: u32 = 0x10;
 const METADATA_CSUM: u32 = 0x400;
 const INODE_EXTENTS: u32 = 0x80000;
+const BG_INODE_UNINIT: u16 = 1;
+const ROOT_INODE: u32 = 2;
+const TYPE_MASK: u16 = 0xf000;
+const REGULAR: u16 = 0x8000;
+const DIRECTORY: u16 = 0x4000;
+// Sync, immutable, append-only, nodump, noatime and huge-file accounting.
+const DATA_INODE_FLAGS: u32 = INODE_EXTENTS | 0xf8 | 0x40000;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_DIR_BLOCKS_PER_LOOKUP: usize = 4096;
 
 /// Exact I/O at filesystem-relative byte offsets, including unaligned offsets.
 pub trait FallibleBlockDevice {
@@ -40,6 +52,9 @@ pub enum CheckedError<E> {
     UnsupportedFeatures,
     InvalidMetadata,
     NotFound,
+    InvalidPath,
+    LookupLimit,
+    UnsupportedDirectory,
     UnsupportedInode,
     ReadOnly,
     UnsupportedWrite,
@@ -56,6 +71,9 @@ impl<E: fmt::Display> fmt::Display for CheckedError<E> {
             UnsupportedFeatures => "unsupported ext4 format or features",
             InvalidMetadata => "invalid ext4 metadata",
             NotFound => "inode not found",
+            InvalidPath => "expected an absolute path with nonempty literal components",
+            LookupLimit => "directory scan limit exceeded",
+            UnsupportedDirectory => "unsupported directory flags or layout",
             UnsupportedInode => "unsupported inode type or flags",
             ReadOnly => "checked ext4 handle is read-only",
             UnsupportedWrite => "write not supported for this volume, inode or range",
@@ -72,7 +90,7 @@ impl<E: core::error::Error + 'static> core::error::Error for CheckedError<E> {
     }
 }
 
-/// Opt-in checked access to existing extent-backed regular files by inode number.
+/// Opt-in checked access to existing extent-backed regular files by inode or path.
 /// The caller must keep the volume offline and stable for the lifetime of this handle.
 pub struct CheckedExt4<D> {
     device: D,
@@ -82,6 +100,7 @@ pub struct CheckedExt4<D> {
 
 struct Geometry {
     blocks: u64,
+    blocks_per_group: u64,
     inodes: u32,
     inodes_per_group: u32,
     inode_size: usize,
@@ -89,6 +108,10 @@ struct Geometry {
     first_after_gdt: u64,
     desc_size: usize,
     seed: Option<u32>,
+    legacy_gdt_seed: Option<u16>,
+    gdt_csum: bool,
+    filetype: bool,
+    flex_bg: bool,
     journaled: bool,
 }
 
@@ -121,6 +144,16 @@ fn crc(seed: u32, data: &[u8]) -> u32 {
     ext4_crc32c(seed, data, data.len() as u32)
 }
 
+fn crc16(mut crc: u16, data: &[u8]) -> u16 {
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xa001 & 0u16.wrapping_sub(crc & 1));
+        }
+    }
+    crc
+}
+
 impl Geometry {
     fn parse<E>(sb: &[u8; 1024], device_bytes: u64) -> Result<Self, CheckedError<E>> {
         if u16_at(sb, 0x38) != 0xef53 {
@@ -141,9 +174,10 @@ impl Geometry {
         // sparse_super2, stable inodes and a clean orphan file.
         const COMPAT: u32 = 0x3f | 0x200 | 0x800 | 0x1000;
         // Incompat: dirent file type, extents, 64-bit, flex_bg, checksum seed.
-        const INCOMPAT: u32 = 0x2 | EXTENTS | BIT64 | 0x200 | CSUM_SEED;
-        // RO compat: sparse super, large/huge file, dir_nlink, extra_isize, metadata_csum.
-        const RO_COMPAT: u32 = 0x46b;
+        const INCOMPAT: u32 = FILETYPE | EXTENTS | BIT64 | FLEX_BG | CSUM_SEED;
+        // RO compat: sparse super, large/huge file, gdt_csum, dir_nlink,
+        // extra_isize and metadata_csum.
+        const RO_COMPAT: u32 = 0x46b | GDT_CSUM;
         if compat & !COMPAT != 0
             || incompat & !INCOMPAT != 0
             || ro_compat & !RO_COMPAT != 0
@@ -205,6 +239,7 @@ impl Geometry {
         }
         Ok(Self {
             blocks,
+            blocks_per_group,
             inodes,
             inodes_per_group,
             inode_size,
@@ -212,6 +247,11 @@ impl Geometry {
             first_after_gdt,
             desc_size,
             seed,
+            legacy_gdt_seed: (seed.is_none() && ro_compat & GDT_CSUM != 0)
+                .then(|| crc16(u16::MAX, &sb[0x68..0x78])),
+            gdt_csum: ro_compat & GDT_CSUM != 0,
+            filetype: incompat & FILETYPE != 0,
+            flex_bg: incompat & FLEX_BG != 0,
             journaled: compat & HAS_JOURNAL != 0,
         })
     }
@@ -247,9 +287,9 @@ impl<D: FallibleBlockDevice> CheckedExt4<D> {
         self.device.read_exact_at(offset, buf).map_err(Io)
     }
 
-    fn file_inode(&self, ino: u32) -> Result<FileInode, CheckedError<D::Error>> {
+    fn load_inode(&self, ino: u32, allow_root: bool) -> Result<FileInode, CheckedError<D::Error>> {
         let g = &self.geometry;
-        if ino < g.first_inode || ino > g.inodes {
+        if ino > g.inodes || ino < g.first_inode && !(allow_root && ino == ROOT_INODE) {
             return Err(NotFound);
         }
         let group = (ino - 1) / g.inodes_per_group;
@@ -263,9 +303,21 @@ impl<D: FallibleBlockDevice> CheckedExt4<D> {
             if crc(crc(seed, &group.to_le_bytes()), desc) as u16 != expected {
                 return Err(InvalidMetadata);
             }
+        } else if let Some(seed) = g.legacy_gdt_seed {
+            // CRC16 skips bg_checksum itself, but includes the upper half of a 64-byte descriptor.
+            let actual = crc16(
+                crc16(crc16(seed, &group.to_le_bytes()), &desc[..30]),
+                &desc[32..],
+            );
+            if actual != u16_at(desc, 30) {
+                return Err(InvalidMetadata);
+            }
         }
         // EXT4_BG_INODE_UNINIT means the group has no allocated inodes.
-        if g.seed.is_some() && u16_at(desc, 18) & 1 != 0 {
+        // EXT4_BG_INODE_ZEROED only describes whether the entire table was zeroed.
+        if (g.seed.is_some() || g.legacy_gdt_seed.is_some())
+            && u16_at(desc, 18) & BG_INODE_UNINIT != 0
+        {
             return Err(NotFound);
         }
         let hi = |p| {
@@ -284,6 +336,35 @@ impl<D: FallibleBlockDevice> CheckedExt4<D> {
             || (table..table + table_blocks).contains(&bitmap)
         {
             return Err(InvalidMetadata);
+        }
+        if g.legacy_gdt_seed.is_some() {
+            let block_bitmap = join(u32_at(desc, 0), hi(32));
+            let group_start = u64::from(group) * g.blocks_per_group;
+            let group_end = (group_start + g.blocks_per_group).min(g.blocks);
+            if !(g.first_after_gdt..g.blocks).contains(&block_bitmap)
+                || block_bitmap == bitmap
+                || (table..table + table_blocks).contains(&block_bitmap)
+                || !g.flex_bg
+                    && (!(group_start..group_end).contains(&bitmap)
+                        || !(group_start..group_end).contains(&block_bitmap)
+                        || table < group_start
+                        || table + table_blocks > group_end)
+            {
+                return Err(InvalidMetadata);
+            }
+            // bg_itable_unused covers the unused suffix, even in a partially initialized group.
+            let unused = u32::from(u16_at(desc, 28))
+                | if g.desc_size == 64 {
+                    u32::from(u16_at(desc, 50)) << 16
+                } else {
+                    0
+                };
+            if unused > g.inodes_per_group {
+                return Err(InvalidMetadata);
+            }
+            if index >= (g.inodes_per_group - unused) as usize {
+                return Err(NotFound);
+            }
         }
 
         let mut bitmap_buf = [0; BLOCK as usize];
@@ -337,15 +418,12 @@ impl<D: FallibleBlockDevice> CheckedExt4<D> {
         }
         let mode = u16_at(raw, 0);
         let flags = u32_at(raw, 32);
-        // Allow sync, immutable, append-only, nodump, noatime and huge-file accounting.
-        const FILE_FLAGS: u32 = INODE_EXTENTS | 0xf8 | 0x40000;
-        if mode & 0xf000 != 0x8000 || flags & INODE_EXTENTS == 0 || flags & !FILE_FLAGS != 0 {
-            return Err(UnsupportedInode);
-        }
-        let size = join(u32_at(raw, 4), u32_at(raw, 108));
-        if size > LOGICAL_LIMIT * BLOCK {
-            return Err(InvalidMetadata);
-        }
+        let size = if mode & TYPE_MASK == REGULAR {
+            join(u32_at(raw, 4), u32_at(raw, 108))
+        } else {
+            // Without largedir, i_size_high does not extend a directory's size.
+            u64::from(u32_at(raw, 4))
+        };
         let mut extent_root = [0; 60];
         extent_root.copy_from_slice(&raw[40..100]);
         Ok(FileInode {
@@ -355,6 +433,25 @@ impl<D: FallibleBlockDevice> CheckedExt4<D> {
             extent_root,
             seed,
         })
+    }
+
+    fn check_file(inode: &FileInode) -> Result<(), CheckedError<D::Error>> {
+        if inode.mode & TYPE_MASK != REGULAR
+            || inode.flags & INODE_EXTENTS == 0
+            || inode.flags & !DATA_INODE_FLAGS != 0
+        {
+            return Err(UnsupportedInode);
+        }
+        if inode.size > LOGICAL_LIMIT * BLOCK {
+            return Err(InvalidMetadata);
+        }
+        Ok(())
+    }
+
+    fn file_inode(&self, ino: u32) -> Result<FileInode, CheckedError<D::Error>> {
+        let inode = self.load_inode(ino, false)?;
+        Self::check_file(&inode)?;
+        Ok(inode)
     }
 
     fn mapping(&self, inode: &FileInode, logical: u64) -> Result<Mapping, CheckedError<D::Error>> {
@@ -449,6 +546,126 @@ impl<D: FallibleBlockDevice> CheckedExt4<D> {
         }
     }
 
+    fn find_child(
+        &self,
+        dir: &FileInode,
+        name: &[u8],
+        budget: &mut usize,
+    ) -> Result<(u32, u8), CheckedError<D::Error>> {
+        if dir.mode & TYPE_MASK != DIRECTORY {
+            return Err(UnsupportedInode);
+        }
+        // Indexed, inline, encrypted and other non-linear directory layouts are unsupported.
+        if dir.flags & INODE_EXTENTS == 0 || dir.flags & !DATA_INODE_FLAGS != 0 {
+            return Err(UnsupportedDirectory);
+        }
+        if dir.size == 0 || dir.size % BLOCK != 0 || dir.size > LOGICAL_LIMIT * BLOCK {
+            return Err(InvalidMetadata);
+        }
+        let mut bytes = [0; BLOCK as usize];
+        let mut logical = 0;
+        let mut map = Mapping {
+            physical: None,
+            end: 0,
+        };
+        let mut map_start = 0;
+        while logical < dir.size / BLOCK {
+            *budget = budget.checked_sub(1).ok_or(LookupLimit)?;
+            if logical == map.end {
+                map = self.mapping(dir, logical)?;
+                map_start = logical;
+            }
+            let block = map.physical.ok_or(InvalidMetadata)? + logical - map_start;
+            self.read_disk(block * BLOCK, &mut bytes)?;
+            let mut end = bytes.len();
+            if let Some(seed) = dir.seed {
+                end -= 12;
+                if bytes[end..end + 8] != [0, 0, 0, 0, 12, 0, 0, 0xde]
+                    || crc(seed, &bytes[..end]) != u32_at(&bytes, end + 8)
+                {
+                    return Err(InvalidMetadata);
+                }
+            }
+            let mut pos = 0;
+            let mut found = None;
+            while pos < end {
+                let entry =
+                    crate::ext4_defs::DirRecord::decode(&bytes[pos..end], self.geometry.filetype)
+                        .ok_or(InvalidMetadata)?;
+                let (ino, kind) = (entry.inode, entry.kind);
+                if ino > self.geometry.inodes {
+                    return Err(InvalidMetadata);
+                }
+                if ino != 0 {
+                    let entry_name = entry.name;
+                    if kind > 7
+                        || entry_name.is_empty()
+                        || entry_name.iter().any(|&b| b == 0 || b == b'/')
+                    {
+                        return Err(InvalidMetadata);
+                    }
+                    if entry_name == name {
+                        if ino < self.geometry.first_inode || found.is_some() {
+                            return Err(InvalidMetadata);
+                        }
+                        found = Some((ino, kind));
+                    }
+                }
+                pos += entry.len;
+            }
+            if let Some(child) = found {
+                return Ok(child);
+            }
+            logical += 1;
+        }
+        Err(NotFound)
+    }
+
+    /// Resolve an absolute path to an allocated, extent-backed regular-file inode.
+    /// Accepts strings or raw filename bytes. Paths may contain at most 4096 bytes,
+    /// and must not contain NUL, empty, `.` or `..` components. Symlinks are not followed.
+    /// Only linear extent-backed directories are supported. At most 4096 directory
+    /// blocks are scanned across the whole lookup, otherwise `LookupLimit` is returned.
+    pub fn lookup_path(&self, path: impl AsRef<[u8]>) -> Result<u32, CheckedError<D::Error>> {
+        let path = path.as_ref();
+        if path.len() > MAX_PATH_BYTES {
+            return Err(InvalidPath);
+        }
+        let path = path.strip_prefix(b"/").ok_or(InvalidPath)?;
+        let components = path.split(|&b| b == b'/');
+        if components.clone().any(|part| {
+            part.is_empty()
+                || part.len() > 255
+                || part == b"."
+                || part == b".."
+                || part.contains(&0)
+        }) {
+            return Err(InvalidPath);
+        }
+
+        let mut budget = MAX_DIR_BLOCKS_PER_LOOKUP;
+        let mut inode = self.load_inode(ROOT_INODE, true)?;
+        let mut components = components.peekable();
+        while let Some(name) = components.next() {
+            let (ino, kind) = self.find_child(&inode, name, &mut budget)?;
+            inode = self.load_inode(ino, false)?;
+            let last = components.peek().is_none();
+            if last {
+                Self::check_file(&inode)?;
+            } else if inode.mode & TYPE_MASK != DIRECTORY {
+                return Err(UnsupportedInode);
+            }
+            // The inode is authoritative; a nonzero type hint must agree with it.
+            if kind != 0 && kind != if last { 1 } else { 2 } {
+                return Err(InvalidMetadata);
+            }
+            if last {
+                return Ok(ino);
+            }
+        }
+        Err(InvalidPath)
+    }
+
     /// Read up to `buf.len()` bytes from an allocated regular-file inode, clipped at EOF.
     /// Holes and unwritten extents read as zeros. On failure the buffer may be partially filled.
     pub fn read_at(
@@ -486,7 +703,7 @@ impl<D: WritableBlockDevice> CheckedExt4<D> {
     /// Only use with a consistent filesystem and exclusive access to its backing storage.
     pub fn open_writable(device: D) -> Result<Self, CheckedError<D::Error>> {
         let mut fs = Self::open(device)?;
-        if fs.geometry.journaled || fs.geometry.seed.is_none() {
+        if fs.geometry.journaled || fs.geometry.seed.is_none() || fs.geometry.gdt_csum {
             return Err(UnsupportedWrite);
         }
         fs.writable = true;

@@ -85,7 +85,7 @@ impl Ext4 {
 
         // start from the first entry
         while offset < BLOCK_SIZE - core::mem::size_of::<Ext4DirEntryTail>() {
-            let de: Ext4DirEntry = block.read_offset_as(offset);
+            let de = Ext4DirEntry::decode_legacy(&block.data[offset..]);
             if !de.unused() && de.compare_name(name) {
                 result.dentry = de;
                 result.offset = offset;
@@ -146,7 +146,7 @@ impl Ext4 {
 
                 // iterate all entries in a block
                 while offset < BLOCK_SIZE - core::mem::size_of::<Ext4DirEntryTail>() {
-                    let de: Ext4DirEntry = ext4block.read_offset_as(offset);
+                    let de = Ext4DirEntry::decode_legacy(&ext4block.data[offset..]);
                     if !de.unused() {
                         entries.push(de);
                     }
@@ -415,7 +415,7 @@ impl Ext4 {
                 // start from the first entry
                 let mut offset = 0;
                 while offset < BLOCK_SIZE - core::mem::size_of::<Ext4DirEntryTail>() {
-                    let de: Ext4DirEntry = ext4block.read_offset_as(offset);
+                    let de = Ext4DirEntry::decode_legacy(&ext4block.data[offset..]);
                     offset += de.entry_len as usize;
                     if de.inode == 0 {
                         continue;

@@ -290,6 +290,139 @@ fn clean_journaled_volume_is_read_only() {
     );
 }
 
+fn path_image() -> Image {
+    let mut img = image();
+    let desc = &mut img.bytes[B..B + 64];
+    let bitmap_crc = crc(45, &[2, 1 << 3]);
+    put16(desc, 26, bitmap_crc as u16);
+    put16(desc, 58, (bitmap_crc >> 16) as u16);
+    put16(desc, 30, 0);
+    let checksum = crc(crc(45, &[0; 4]), desc);
+    put16(desc, 30, checksum as u16);
+    img.bytes[3 * B] = 2;
+
+    let raw = &mut img.bytes[4 * B + 256..4 * B + 512];
+    put16(raw, 0, 0o40755);
+    put32(raw, 4, B as u32);
+    put16(raw, 26, 2);
+    put32(raw, 32, 0x80000);
+    extent_header(&mut raw[40..100], 1, 4, 0);
+    extent(&mut raw[40..100], 0, 0, 1, 6);
+    seal_root(&mut img);
+
+    let dir = &mut img.bytes[6 * B..7 * B];
+    for (pos, ino, len, name) in [
+        (0, 2, 12, &b"."[..]),
+        (12, 2, 12, &b".."[..]),
+        (24, INO, 12, &b"\xff"[..]),
+        (36, 0, 4048, &b""[..]),
+    ] {
+        put32(dir, pos, ino);
+        put16(dir, pos + 4, len);
+        put16(dir, pos + 6, name.len() as u16);
+        dir[pos + 8..pos + 8 + name.len()].copy_from_slice(name);
+    }
+    dir[B - 12..B - 4].copy_from_slice(&[0, 0, 0, 0, 12, 0, 0, 0xde]);
+    seal_dir(&mut img);
+    img
+}
+
+fn root_seed() -> u32 {
+    crc(crc(45, &2u32.to_le_bytes()), &[0; 4])
+}
+
+fn seal_root(img: &mut Image) {
+    let raw = &mut img.bytes[4 * B + 256..4 * B + 512];
+    put16(raw, 124, 0);
+    let sum = crc(root_seed(), raw);
+    put16(raw, 124, sum as u16);
+}
+
+fn seal_dir(img: &mut Image) {
+    let dir = &mut img.bytes[6 * B..7 * B];
+    let sum = crc(root_seed(), &dir[..B - 12]);
+    put32(dir, B - 4, sum);
+}
+
+#[test]
+fn lookup_checks_absolute_byte_paths_and_propagates_io() {
+    let mut img = path_image();
+    let fs = CheckedExt4::open(&mut img).unwrap();
+    assert_eq!(fs.lookup_path(b"/\xff"), Ok(INO));
+    assert_eq!(fs.lookup_path("/missing"), Err(CheckedError::NotFound));
+    for path in [
+        "", "/", "relative", "//file", "/file/", "/./file", "/../file", "/nul\0",
+    ] {
+        assert_eq!(fs.lookup_path(path), Err(CheckedError::InvalidPath));
+    }
+    assert_eq!(
+        fs.lookup_path(format!("/{}", "x".repeat(256))),
+        Err(CheckedError::InvalidPath)
+    );
+    assert_eq!(
+        fs.lookup_path("/a".repeat(2049)),
+        Err(CheckedError::InvalidPath)
+    );
+
+    let fault = Fault::Read(6 * B as u64);
+    fs.into_device().fault = Some(fault);
+    let fs = CheckedExt4::open(&mut img).unwrap();
+    assert_eq!(fs.lookup_path(b"/\xff"), Err(CheckedError::Io(fault)));
+}
+
+#[test]
+fn lookup_rejects_bad_directory_blocks_and_unsupported_layouts() {
+    for (offset, value) in [(24, 17), (28, 10), (30, 5), (40, 4096)] {
+        let mut img = path_image();
+        put16(&mut img.bytes, 6 * B + offset, value);
+        seal_dir(&mut img);
+        let fs = CheckedExt4::open(&mut img).unwrap();
+        assert_eq!(fs.lookup_path(b"/\xff"), Err(CheckedError::InvalidMetadata));
+    }
+    let mut img = path_image();
+    img.bytes[7 * B - 1] ^= 1;
+    let fs = CheckedExt4::open(&mut img).unwrap();
+    assert_eq!(fs.lookup_path(b"/\xff"), Err(CheckedError::InvalidMetadata));
+
+    for (offset, value, expected) in [
+        (32, 0x81000, CheckedError::UnsupportedDirectory),
+        (4, 2 * B as u32, CheckedError::InvalidMetadata),
+    ] {
+        let mut img = path_image();
+        put32(&mut img.bytes, 4 * B + 256 + offset, value);
+        seal_root(&mut img);
+        let fs = CheckedExt4::open(&mut img).unwrap();
+        assert_eq!(fs.lookup_path("/missing"), Err(expected));
+    }
+}
+
+#[test]
+fn lookup_stops_before_reading_directory_block_past_budget() {
+    let mut img = path_image();
+    let mut empty = [0; B];
+    put16(&mut empty, 4, (B - 12) as u16);
+    empty[B - 12..B - 4].copy_from_slice(&[0, 0, 0, 0, 12, 0, 0, 0xde]);
+    let sum = crc(root_seed(), &empty[..B - 12]);
+    put32(&mut empty, B - 4, sum);
+
+    let blocks = 6 + 4097;
+    img.bytes.resize(blocks * B, 0);
+    for offset in [4, 0x20, 0x24] {
+        put32(&mut img.bytes, 1024 + offset, blocks as u32);
+    }
+    seal_super(&mut img.bytes);
+    let raw = &mut img.bytes[4 * B + 256..4 * B + 512];
+    put32(raw, 4, (4097 * B) as u32);
+    extent(&mut raw[40..100], 0, 0, 4097, 6);
+    seal_root(&mut img);
+    for block in img.bytes[6 * B..].chunks_exact_mut(B) {
+        block.copy_from_slice(&empty);
+    }
+    img.fault = Some(Fault::Read((6 + 4096) * B as u64));
+    let fs = CheckedExt4::open(&mut img).unwrap();
+    assert_eq!(fs.lookup_path("/missing"), Err(CheckedError::LookupLimit));
+}
+
 #[test]
 fn ext4_open_still_uses_the_original_block_device_contract() {
     struct Legacy(Vec<u8>);
