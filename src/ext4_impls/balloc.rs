@@ -84,7 +84,8 @@ impl Ext4 {
         if self.super_block.first_data_block() != 0 && baddr != 0 {
             baddr -= 1;
         }
-        (baddr / self.super_block.blocks_per_group() as u64) as u32
+        u32::try_from(baddr / self.super_block.blocks_per_group() as u64)
+            .expect("block group number does not fit u32")
     }
 
     /// Compute the starting block address of a block group.
@@ -99,7 +100,9 @@ impl Ext4 {
         if self.super_block.first_data_block() != 0 {
             baddr += 1;
         }
-        baddr + bgid as u64 * self.super_block.blocks_per_group() as u64
+        (u64::from(bgid) * u64::from(self.super_block.blocks_per_group()))
+            .checked_add(baddr)
+            .expect("block group start overflow")
     }
 
     /// Convert block address to relative index in block group.
@@ -128,11 +131,9 @@ impl Ext4 {
     ///
     /// * `Ext4Fsblk` - Absolute block address.
     pub fn bg_idx_to_addr(&self, index: u32, bgid: u32) -> Ext4Fsblk {
-        let mut index = index;
-        if self.super_block.first_data_block() != 0 {
-            index += 1;
-        }
-        (self.super_block.blocks_per_group() as u64 * bgid as u64) + index as u64
+        self.get_block_of_bgid(bgid)
+            .checked_add(u64::from(index))
+            .expect("block address overflow")
     }
 
     /// Allocate a new block.
@@ -197,7 +198,7 @@ impl Ext4 {
             // Load block with bitmap
             let bmp_blk_adr = block_group.get_block_bitmap_block(super_block);
             let mut bitmap_block =
-                Block::load(&self.block_device, bmp_blk_adr as usize * BLOCK_SIZE);
+                Block::load_u64(&self.block_device, block_byte_offset(bmp_blk_adr));
 
             // Check if goal is free
             if ext4_bmap_is_bit_clr(&bitmap_block.data, idx_in_bg) {
@@ -208,7 +209,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, idx_in_bg);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset_u64(bitmap_block.disk_offset, &bitmap_block.data);
                     alloc = self.bg_idx_to_addr(idx_in_bg, bgid);
 
                     /* Update free block counts */
@@ -232,7 +233,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, tmp_idx);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset_u64(bitmap_block.disk_offset, &bitmap_block.data);
                     alloc = self.bg_idx_to_addr(tmp_idx, bgid);
                     self.update_free_block_counts(inode_ref, &mut block_group, bgid as usize)?;
                     return Ok(alloc);
@@ -248,7 +249,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, rel_blk_idx);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset_u64(bitmap_block.disk_offset, &bitmap_block.data);
                     alloc = self.bg_idx_to_addr(rel_blk_idx, bgid);
                     self.update_free_block_counts(inode_ref, &mut block_group, bgid as usize)?;
                     return Ok(alloc);
@@ -332,14 +333,14 @@ impl Ext4 {
             // Load block with bitmap
             let bmp_blk_adr = block_group.get_block_bitmap_block(super_block);
             let mut bitmap_block =
-                Block::load(&self.block_device, bmp_blk_adr as usize * BLOCK_SIZE);
+                Block::load_u64(&self.block_device, block_byte_offset(bmp_blk_adr));
 
             // Check if goal is free
             if ext4_bmap_is_bit_clr(&bitmap_block.data, idx_in_bg) {
                 ext4_bmap_bit_set(&mut bitmap_block.data, idx_in_bg);
                 block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                 self.block_device
-                    .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                    .write_offset_u64(bitmap_block.disk_offset, &bitmap_block.data);
                 alloc = self.bg_idx_to_addr(idx_in_bg, bgid);
 
                 /* Update free block counts */
@@ -363,7 +364,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, tmp_idx);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset_u64(bitmap_block.disk_offset, &bitmap_block.data);
                     alloc = self.bg_idx_to_addr(tmp_idx, bgid);
                     self.update_free_block_counts(inode_ref, &mut block_group, bgid as usize)?;
 
@@ -386,7 +387,7 @@ impl Ext4 {
                     ext4_bmap_bit_set(&mut bitmap_block.data, rel_blk_idx);
                     block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_block.data);
                     self.block_device
-                        .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_block.data);
+                        .write_offset_u64(bitmap_block.disk_offset, &bitmap_block.data);
                     alloc = self.bg_idx_to_addr(rel_blk_idx, bgid);
                     self.update_free_block_counts(inode_ref, &mut block_group, bgid as usize)?;
 
@@ -447,41 +448,34 @@ impl Ext4 {
 
         let blocks_per_group = super_block.blocks_per_group();
 
-        let bgid = start / blocks_per_group as u64;
+        while count > 0 {
+            let bgid = self.get_bgid_of_block(start) as usize;
+            let idx_in_bg = self.addr_to_idx_bg(start);
 
-        let mut bg_first = start / blocks_per_group as u64;
-        let mut bg_last = (start + count as u64 - 1) / blocks_per_group as u64;
-
-        while bg_first <= bg_last {
-            let idx_in_bg = start % blocks_per_group as u64;
-
-            let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid as usize);
+            let mut bg = Ext4BlockGroup::load_new(&self.block_device, &super_block, bgid);
 
             let block_bitmap_block = bg.get_block_bitmap_block(&super_block);
             let mut raw_data = self
                 .block_device
-                .read_offset(block_bitmap_block as usize * BLOCK_SIZE);
+                .read_offset_u64(block_byte_offset(block_bitmap_block));
             let mut data: &mut Vec<u8> = &mut raw_data;
 
-            let mut free_cnt = BLOCK_SIZE * 8 - idx_in_bg as usize;
-
-            if count > free_cnt {
-            } else {
-                free_cnt = count;
-            }
+            let free_cnt = min(count, (blocks_per_group - idx_in_bg) as usize);
 
             ext4_bmap_bits_free(
                 data,
-                idx_in_bg as u32,
-                idx_in_bg as u32 + free_cnt as u32 - 1,
+                idx_in_bg,
+                idx_in_bg + free_cnt as u32 - 1,
             );
 
             count -= free_cnt;
-            start += free_cnt as u64;
+            start = start
+                .checked_add(free_cnt as u64)
+                .expect("free block range overflow");
 
             bg.set_block_group_balloc_bitmap_csum(&super_block, data);
             self.block_device
-                .write_offset(block_bitmap_block as usize * BLOCK_SIZE, data);
+                .write_offset_u64(block_byte_offset(block_bitmap_block), data);
 
             /* Update superblock free blocks count */
             let mut super_blk_free_blocks = super_block.free_blocks_count();
@@ -501,9 +495,7 @@ impl Ext4 {
             let mut fb_cnt = bg.get_free_blocks_count();
             fb_cnt += free_cnt as u64;
             bg.set_free_blocks_count(fb_cnt as u32);
-            bg.sync_to_disk_with_csum(&self.block_device, bgid as usize, &super_block);
-
-            bg_first += 1;
+            bg.sync_to_disk_with_csum(&self.block_device, bgid, &super_block);
         }
     }
 
@@ -589,7 +581,7 @@ impl Ext4 {
             let bmp_blk_adr = block_group.get_block_bitmap_block(super_block);
             let mut bitmap_data = self
                 .block_device
-                .read_offset(bmp_blk_adr as usize * BLOCK_SIZE);
+                .read_offset_u64(block_byte_offset(bmp_blk_adr));
 
             // Compute indexes and limits
             let first_in_bg = self.get_block_of_bgid(bgid);
@@ -704,7 +696,7 @@ impl Ext4 {
                 // Update bitmap on disk
                 block_group.set_block_group_balloc_bitmap_csum(super_block, &bitmap_data);
                 self.block_device
-                    .write_offset(bmp_blk_adr as usize * BLOCK_SIZE, &bitmap_data);
+                    .write_offset_u64(block_byte_offset(bmp_blk_adr), &bitmap_data);
 
                 // Update block group free blocks count
                 let new_free_count = free_blocks - found_blocks as u64;

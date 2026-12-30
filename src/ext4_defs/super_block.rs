@@ -162,7 +162,7 @@ impl Ext4Superblock {
             block_group_count += 1;
         }
 
-        block_group_count as u32
+        u32::try_from(block_group_count).expect("block group count does not fit u32")
     }
 
     pub fn blocks_count(&self) -> u32 {
@@ -213,7 +213,7 @@ impl Ext4Superblock {
         let data = unsafe {
             core::slice::from_raw_parts(self as *const _ as *const u8, size_of::<Ext4Superblock>())
         };
-        block_device.write_offset(SUPERBLOCK_OFFSET, data);
+        block_device.write_offset_u64(SUPERBLOCK_OFFSET as u64, data);
     }
 
     pub fn sync_to_disk_with_csum(&mut self, block_device: &Arc<dyn BlockDevice>) {
@@ -226,7 +226,7 @@ impl Ext4Superblock {
         let data = unsafe {
             core::slice::from_raw_parts(self as *const _ as *const u8, size_of::<Ext4Superblock>())
         };
-        block_device.write_offset(SUPERBLOCK_OFFSET, data);
+        block_device.write_offset_u64(SUPERBLOCK_OFFSET as u64, data);
     }
 
     pub fn incompat_features(&self) -> u32 {

@@ -1,3 +1,4 @@
+use super::file::logical_block;
 use crate::prelude::*;
 use crate::return_errno_with_message;
 
@@ -36,7 +37,7 @@ impl Ext4 {
 
         // iterate all blocks
         while iblock < total_blocks {
-            let search_path = self.find_extent(&parent, iblock as u32);
+            let search_path = self.find_extent(&parent, logical_block(iblock)?);
 
             if let Ok(path) = search_path {
                 // get the last path
@@ -46,13 +47,13 @@ impl Ext4 {
                 fblock = path.pblock;
 
                 // load physical block
-                let mut ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE);
+                let mut ext4block = Block::load_u64(&self.block_device, block_byte_offset(fblock));
 
                 // find entry in block
                 let r = self.dir_find_in_block(&ext4block, name, result);
 
                 if r.is_ok() {
-                    result.pblock_id = fblock as usize;
+                    result.pblock_id = fblock;
                     return Ok(EOK);
                 }
             } else {
@@ -84,7 +85,7 @@ impl Ext4 {
 
         // start from the first entry
         while offset < BLOCK_SIZE - core::mem::size_of::<Ext4DirEntryTail>() {
-            let de: Ext4DirEntry = block.read_offset_as(offset);
+            let de = Ext4DirEntry::decode_legacy(&block.data[offset..]);
             if !de.unused() && de.compare_name(name) {
                 result.dentry = de;
                 result.offset = offset;
@@ -127,7 +128,10 @@ impl Ext4 {
         // iterate all blocks
         while iblock < total_blocks {
             // get physical block id of a logical block id
-            let search_path = self.find_extent(&inode_ref, iblock as u32);
+            let Ok(logical) = logical_block(iblock) else {
+                break;
+            };
+            let search_path = self.find_extent(&inode_ref, logical);
 
             if let Ok(path) = search_path {
                 // get the last path
@@ -137,12 +141,12 @@ impl Ext4 {
                 let fblock = path.pblock;
 
                 // load physical block
-                let ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE);
+                let ext4block = Block::load_u64(&self.block_device, block_byte_offset(fblock));
                 let mut offset = 0;
 
                 // iterate all entries in a block
                 while offset < BLOCK_SIZE - core::mem::size_of::<Ext4DirEntryTail>() {
-                    let de: Ext4DirEntry = ext4block.read_offset_as(offset);
+                    let de = Ext4DirEntry::decode_legacy(&ext4block.data[offset..]);
                     if !de.unused() {
                         entries.push(de);
                     }
@@ -191,10 +195,10 @@ impl Ext4 {
         let mut iblock = 0;
         while iblock < total_blocks {
             // get physical block id of a logical block id
-            let pblock = self.get_pblock_idx(parent, iblock as u32)?;
+            let pblock = self.get_pblock_idx(parent, logical_block(iblock)?)?;
 
             // load physical block
-            let mut ext4block = Block::load(&self.block_device, pblock as usize * BLOCK_SIZE);
+            let mut ext4block = Block::load_u64(&self.block_device, block_byte_offset(pblock));
 
             let result = self.try_insert_to_existing_block(&mut ext4block, name, child.inode_num);
 
@@ -214,7 +218,7 @@ impl Ext4 {
         let new_block = self.append_inode_pblk(parent)?;
 
         // load new block
-        let mut new_ext4block = Block::load(&self.block_device, new_block as usize * BLOCK_SIZE);
+        let mut new_ext4block = Block::load_u64(&self.block_device, block_byte_offset(new_block));
 
         // write new entry to the new block
         // must succeed, as we just allocated the block
@@ -333,7 +337,7 @@ impl Ext4 {
 
         let r = self.dir_find_entry(parent.inode_num, path, &mut result)?;
 
-        let mut ext4block = Block::load(&self.block_device, result.pblock_id * BLOCK_SIZE);
+        let mut ext4block = Block::load_u64(&self.block_device, block_byte_offset(result.pblock_id));
 
         // Invalidate entry first
         let de_del: &mut Ext4DirEntry = ext4block.read_offset_as_mut(result.offset);
@@ -393,7 +397,10 @@ impl Ext4 {
 
         // iterate all blocks
         while iblock < total_blocks {
-            let search_path = self.find_extent(&parent, iblock as u32);
+            let Ok(logical) = logical_block(iblock) else {
+                break;
+            };
+            let search_path = self.find_extent(&parent, logical);
 
             if let Ok(path) = search_path {
                 // get the last path
@@ -403,12 +410,12 @@ impl Ext4 {
                 fblock = path.pblock;
 
                 // load physical block
-                let ext4block = Block::load(&self.block_device, fblock as usize * BLOCK_SIZE);
+                let ext4block = Block::load_u64(&self.block_device, block_byte_offset(fblock));
 
                 // start from the first entry
                 let mut offset = 0;
                 while offset < BLOCK_SIZE - core::mem::size_of::<Ext4DirEntryTail>() {
-                    let de: Ext4DirEntry = ext4block.read_offset_as(offset);
+                    let de = Ext4DirEntry::decode_legacy(&ext4block.data[offset..]);
                     offset += de.entry_len as usize;
                     if de.inode == 0 {
                         continue;

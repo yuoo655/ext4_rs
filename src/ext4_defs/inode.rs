@@ -464,10 +464,17 @@ impl Ext4Inode {
     }
 
     pub fn sync_inode_to_disk(&self, block_device: &Arc<dyn BlockDevice>, inode_pos: usize) {
+        self.sync_inode_to_disk_u64(block_device, inode_pos as u64);
+    }
+
+    pub fn sync_inode_to_disk_u64(&self, block_device: &Arc<dyn BlockDevice>, inode_pos: u64) {
         let data = unsafe {
             core::slice::from_raw_parts(self as *const _ as *const u8, size_of::<Ext4Inode>())
         };
-        block_device.write_offset(inode_pos, data);
+        inode_pos
+            .checked_add(data.len() as u64 - 1)
+            .expect("inode write range overflow");
+        block_device.write_offset_u64(inode_pos, data);
     }
 
     pub fn root_extent_block(&self) -> u64 {

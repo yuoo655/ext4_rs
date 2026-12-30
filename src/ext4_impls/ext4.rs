@@ -41,7 +41,7 @@ impl Ext4 {
                 end_blk: ino_bmp,
             });
             // inode table
-            let ino_tbl = block_group.get_inode_table_blk_num() as u64;
+            let ino_tbl = block_group.get_inode_table_blk_num_u64();
             let itb_per_group =
                 ((inodes_per_group as u64 * inode_size + block_size - 1) / block_size) as u64;
             zones.push(SystemZone {
@@ -55,7 +55,7 @@ impl Ext4 {
     /// Opens and loads an Ext4 from the `block_device`.
     pub fn open(block_device: Arc<dyn BlockDevice>) -> Self {
         // Load the superblock
-        let block = Block::load(&block_device, SUPERBLOCK_OFFSET);
+        let block = Block::load_u64(&block_device, SUPERBLOCK_OFFSET as u64);
         let super_block: Ext4Superblock = block.read_as();
 
         // drop(block);

@@ -70,7 +70,14 @@ pub struct Disk {}
 
 impl BlockDevice for Disk {
     fn read_offset(&self, offset: usize) -> Vec<u8> {
-        // log::info!("read_offset: {:x?}", offset);
+        self.read_offset_u64(offset as u64)
+    }
+
+    fn write_offset(&self, offset: usize, data: &[u8]) {
+        self.write_offset_u64(offset as u64, data);
+    }
+
+    fn read_offset_u64(&self, offset: u64) -> Vec<u8> {
         use std::fs::OpenOptions;
         use std::io::{Read, Seek};
         let mut file = OpenOptions::new()
@@ -78,14 +85,14 @@ impl BlockDevice for Disk {
             .write(true)
             .open("ex4.img")
             .unwrap();
-        let mut buf = vec![0u8; BLOCK_SIZE as usize];
-        let _r = file.seek(std::io::SeekFrom::Start(offset as u64));
-        let _r = file.read_exact(&mut buf);
+        let mut buf = vec![0u8; BLOCK_SIZE];
+        file.seek(std::io::SeekFrom::Start(offset)).unwrap();
+        file.read_exact(&mut buf).unwrap();
 
         buf
     }
 
-    fn write_offset(&self, offset: usize, data: &[u8]) {
+    fn write_offset_u64(&self, offset: u64, data: &[u8]) {
         use std::fs::OpenOptions;
         use std::io::{Seek, Write};
         let mut file = OpenOptions::new()
@@ -94,8 +101,8 @@ impl BlockDevice for Disk {
             .open("ex4.img")
             .unwrap();
 
-        let _r = file.seek(std::io::SeekFrom::Start(offset as u64));
-        let _r = file.write_all(&data);
+        file.seek(std::io::SeekFrom::Start(offset)).unwrap();
+        file.write_all(data).unwrap();
     }
 }
 
@@ -188,12 +195,16 @@ fn main() {
         .create(ROOT_INODE, "4G.txt", inode_mode | inode_perm)
         .unwrap();
     log::info!("----write file----");
-    const WRITE_SIZE: usize = (1024 * 1024 * 1024 * 4);
-    let write_buf = vec![0x41 as u8; WRITE_SIZE];
+    const WRITE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 128 * 1024 * 1024;
+    let write_buf = vec![0x41; CHUNK_SIZE];
 
     // Record start time
     let start_time = std::time::Instant::now();
-    let r = ext4.write_at(inode_ref.inode_num, 0, &write_buf);
+    for offset in (0..WRITE_SIZE).step_by(CHUNK_SIZE) {
+        let written = ext4.write_at_u64(inode_ref.inode_num, offset, &write_buf).unwrap();
+        assert_eq!(written, CHUNK_SIZE);
+    }
     let end_time = start_time.elapsed();
 
     // Calculate and display write speed
@@ -202,10 +213,10 @@ fn main() {
     log::info!("Total time: {:.2} seconds", end_time.as_secs_f64());
 
     log::info!("----write done verifying----");
-    const BLOCKS_PER_128MB: usize = 32768; // 128MB / 4KB = 32768 blocks
+    const BLOCKS_PER_128MB: u64 = 32768; // 128MB / 4KB = 32768 blocks
     let mut last_progress = 0;
-    for i in 0..WRITE_SIZE / BLOCK_SIZE {
-        let offset = (i * BLOCK_SIZE) as i64;
+    for i in 0..WRITE_SIZE / BLOCK_SIZE as u64 {
+        let offset = (i * BLOCK_SIZE as u64) as i64;
         let write_data = vec![0x41 as u8; BLOCK_SIZE];
         let read_data = ext4
             .ext4_file_read(inode_ref.inode_num as u64, BLOCK_SIZE as u32, offset)
