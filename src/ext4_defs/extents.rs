@@ -96,7 +96,7 @@ pub struct ExtentPathNode {
     pub extent: Option<Ext4Extent>,     // same reason as above
     pub position: usize,                // position of search result in the node
     pub pblock: u64,                    // physical block of search result
-    pub pblock_of_node: usize,          // physical block of this node
+    pub pblock_of_node: u64,            // physical block of this node
 }
 
 /// load methods for Ext4ExtentHeader
@@ -281,6 +281,16 @@ impl ExtentNode {
 impl ExtentNode {
     /// Binary search for the extent that contains the given block.
     pub fn binsearch_extent(&mut self, lblock: Ext4Lblk) -> Option<(Ext4Extent, usize)> {
+        if self.header.entries_count == 0 {
+            return None;
+        }
+        let (extent, position) = self.extent_candidate(lblock)?;
+        let delta = lblock.checked_sub(extent.get_first_block())?;
+        (delta < u32::from(extent.get_actual_len())).then_some((extent, position))
+    }
+
+    // Tree edits need the search position even outside an extent or in an empty leaf.
+    pub(crate) fn extent_candidate(&mut self, lblock: Ext4Lblk) -> Option<(Ext4Extent, usize)> {
         // empty node
         if self.header.entries_count == 0 {
             match &self.data {
@@ -451,8 +461,9 @@ impl Ext4ExtentIndex {
 
     /// Stores the physical block number to which this extent points.
     pub fn store_pblock(&mut self, pblock: u64) {
+        let hi = u16::try_from(pblock >> 32).expect("extent index block does not fit 48 bits");
         self.leaf_lo = (pblock & 0xffffffff) as u32;
-        self.leaf_hi = (pblock >> 32) as u16;
+        self.leaf_hi = hi;
     }
 }
 
@@ -476,8 +487,9 @@ impl Ext4Extent {
 
     /// Stores the physical block number to which this extent points.
     pub fn store_pblock(&mut self, pblock: u64) {
+        let hi = u16::try_from(pblock >> 32).expect("extent block does not fit 48 bits");
         self.start_lo = (pblock & 0xffffffff) as u32;
-        self.start_hi = (pblock >> 32) as u16;
+        self.start_hi = hi;
     }
 
     /// Returns true if the extent is unwritten.
@@ -654,6 +666,7 @@ mod tests {
         // Search for a block outside the extents
         let result = node.binsearch_extent(20);
         assert!(result.is_none());
+        assert_eq!(node.extent_candidate(20).unwrap().1, 1);
     }
 
     #[test]

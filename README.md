@@ -55,7 +55,38 @@ cargo run ./foo/
 
 # how to use 
 
+## Checked I/O (opt-in)
+
+The legacy `BlockDevice` and `Ext4::open` are unchanged. For fallible I/O, implement
+`FallibleBlockDevice` with the backing storage's byte length and exact reads at
+filesystem-relative `u64` byte offsets. Then use `CheckedExt4::open(device)` and
+`read_at(inode, offset, &mut buf)` for existing extent-backed regular files. Errors
+from the device are returned as `CheckedError::Io(error)`. Reads stop at EOF and
+return zeros for filesystem holes and unwritten extents, not for failed I/O.
+
+The checked API accepts clean, dynamic-revision ext4 with 4 KiB blocks and supported
+features. It validates the superblock and geometry on open and checks the metadata
+it traverses on access, including CRC32C when enabled. Clean journaled volumes can
+be read; dirty, recovery-required, and unsupported volumes are rejected. This is
+not a filesystem checker, a path/namespace API, or a journal implementation.
+
+To overwrite existing data, also implement `WritableBlockDevice` and explicitly
+use `CheckedExt4::open_writable(device)`. Writes require a clean, consistent,
+non-journaled volume with metadata checksums and exclusive access to its backing
+storage. `write_at(inode, offset, data)` only overwrites initialized extents within
+EOF; it does not allocate, resize, change timestamps, or update metadata. It rejects
+immutable, append-only and set-ID files. Rejected ranges are checked before writes
+begin, but an I/O failure can leave a partial write. There is no rollback, crash
+atomicity, or implicit flush. Keep the backing volume offline and do not modify it
+through another handle while using either checked mode.
+
 ## impl BlockDevice Trait
+
+Device offsets are filesystem-relative byte positions, not indexes into a memory buffer.
+Existing `usize` implementations still work for ranges they can represent. To support
+larger images on 32-bit targets, override both `u64` methods as shown below. The default
+implementations panic for out-of-range requests rather than truncating them. Use
+`Ext4::read_at_u64` and `Ext4::write_at_u64` for large offsets within a file.
 
 ```rust
 #[derive(Debug)]
@@ -63,6 +94,14 @@ pub struct Disk {}
 
 impl BlockDevice for Disk {
     fn read_offset(&self, offset: usize) -> Vec<u8> {
+        self.read_offset_u64(offset as u64)
+    }
+
+    fn write_offset(&self, offset: usize, data: &[u8]) {
+        self.write_offset_u64(offset as u64, data);
+    }
+
+    fn read_offset_u64(&self, offset: u64) -> Vec<u8> {
         use std::fs::OpenOptions;
         use std::io::{Read, Seek};
         let mut file = OpenOptions::new()
@@ -70,14 +109,14 @@ impl BlockDevice for Disk {
             .write(true)
             .open("ex4.img")
             .unwrap();
-        let mut buf = vec![0u8; BLOCK_SIZE as usize];
-        let _r = file.seek(std::io::SeekFrom::Start(offset as u64));
-        let _r = file.read_exact(&mut buf);
+        let mut buf = vec![0u8; BLOCK_SIZE];
+        file.seek(std::io::SeekFrom::Start(offset)).unwrap();
+        file.read_exact(&mut buf).unwrap();
 
         buf
     }
 
-    fn write_offset(&self, offset: usize, data: &[u8]) {
+    fn write_offset_u64(&self, offset: u64, data: &[u8]) {
         use std::fs::OpenOptions;
         use std::io::{Seek, Write};
         let mut file = OpenOptions::new()
@@ -86,8 +125,8 @@ impl BlockDevice for Disk {
             .open("ex4.img")
             .unwrap();
 
-        let _r = file.seek(std::io::SeekFrom::Start(offset as u64));
-        let _r = file.write_all(&data);
+        file.seek(std::io::SeekFrom::Start(offset)).unwrap();
+        file.write_all(data).unwrap();
     }
 }
 

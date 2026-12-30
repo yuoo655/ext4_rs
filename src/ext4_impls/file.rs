@@ -2,8 +2,14 @@ use crate::ext4_defs::*;
 use crate::prelude::*;
 use crate::return_errno_with_message;
 use crate::utils::path_check;
-use core::cmp::max;
 // use std::time::{Duration, Instant};
+
+pub(super) fn logical_block(block: u64) -> Result<Ext4Lblk> {
+    match Ext4Lblk::try_from(block) {
+        Ok(block) => Ok(block),
+        Err(_) => return_errno_with_message!(Errno::EFBIG, "Logical block number overflow"),
+    }
+}
 
 impl Ext4 {
     /// Link a child inode to a parent directory
@@ -164,115 +170,39 @@ impl Ext4 {
     /// Returns:
     /// `Result<usize>` - number of bytes read
     pub fn read_at(&self, inode: u32, offset: usize, read_buf: &mut [u8]) -> Result<usize> {
-        // read buf is empty, return 0
-        let mut read_buf_len = read_buf.len();
-        if read_buf_len == 0 {
-            log::error!("[Read] Empty read buffer, returning 0");
+        self.read_at_u64(inode, offset as u64, read_buf)
+    }
+
+    /// Read at a 64-bit byte offset within the file.
+    pub fn read_at_u64(&self, inode: u32, offset: u64, read_buf: &mut [u8]) -> Result<usize> {
+        if read_buf.is_empty() {
             return Ok(0);
         }
 
-        // get the inode reference
         let inode_ref = self.get_inode_ref(inode);
         let file_size = inode_ref.inode.size();
-        let total_blocks = (file_size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
-
-        // if the offset is greater than the file size, return 0
-        if offset >= file_size as usize {
+        if offset >= file_size {
             return Ok(0);
         }
 
-        // adjust the read buffer size if the read buffer size is greater than the file size
-        if offset + read_buf_len > file_size as usize {
-            read_buf_len = file_size as usize - offset;
-            log::trace!("[Read] Adjusted read size to {} bytes to not exceed file size (offset: {}, file_size: {})", 
-                read_buf_len, offset, file_size);
-        }
-
-        // calculate the start block and unaligned size
-        let iblock_start = offset / BLOCK_SIZE;
-        let iblock_last = (offset + read_buf_len + BLOCK_SIZE - 1) / BLOCK_SIZE; // round up to include the last partial block
-        let unaligned_start_offset = offset % BLOCK_SIZE;
-
-        // Ensure we don't read beyond the last block
-        let iblock_last = min(iblock_last, total_blocks as usize);
-
-        // Buffer to keep track of read bytes
-        let mut cursor = 0;
-        let mut total_bytes_read = 0;
-        let mut iblock = iblock_start;
-
-        // Unaligned read at the beginning
-        if unaligned_start_offset > 0 {
-            let adjust_read_size = min(BLOCK_SIZE - unaligned_start_offset, read_buf_len);
-
-            // get iblock physical block id
-            let pblock_idx = match self.get_pblock_idx(&inode_ref, iblock as u32) {
-                Ok(idx) => idx,
-                Err(e) => {
-                    return_errno_with_message!(
-                        Errno::EIO,
-                        "Failed to get physical block for logical block"
-                    );
-                }
-            };
-
-            // read data
+        let read_len = min(read_buf.len() as u64, file_size - offset) as usize;
+        let mut iblock = offset / BLOCK_SIZE as u64;
+        let mut in_block = (offset % BLOCK_SIZE as u64) as usize;
+        let mut read = 0;
+        while read < read_len {
+            let logical = logical_block(iblock)?;
+            let physical = self.get_pblock_idx(&inode_ref, logical)?;
             let data = self
                 .block_device
-                .read_offset(pblock_idx as usize * BLOCK_SIZE);
-
-            // copy data to read buffer
-            read_buf[cursor..cursor + adjust_read_size].copy_from_slice(
-                &data[unaligned_start_offset..unaligned_start_offset + adjust_read_size],
-            );
-
-            // update cursor and total bytes read
-            cursor += adjust_read_size;
-            total_bytes_read += adjust_read_size;
+                .read_offset_u64(block_byte_offset(physical));
+            let len = min(BLOCK_SIZE - in_block, read_len - read);
+            read_buf[read..read + len].copy_from_slice(&data[in_block..in_block + len]);
+            read += len;
             iblock += 1;
+            in_block = 0;
         }
 
-        // Continue with full block reads
-        while total_bytes_read < read_buf_len && iblock < iblock_last {
-            let mut read_length = min(BLOCK_SIZE, read_buf_len - total_bytes_read);
-
-            // Check if this is the last block of the file
-            if iblock as u64 >= total_blocks - 1 {
-                let remaining_bytes = file_size as usize - (iblock * BLOCK_SIZE);
-                let actual_read_length = min(read_length, remaining_bytes);
-
-                if actual_read_length < read_length {
-                    read_length = actual_read_length;
-                }
-            }
-
-            // get iblock physical block id
-            let pblock_idx = match self.get_pblock_idx(&inode_ref, iblock as u32) {
-                Ok(idx) => idx,
-                Err(e) => {
-                    return_errno_with_message!(
-                        Errno::EIO,
-                        "Failed to get physical block for logical block"
-                    );
-                }
-            };
-
-            // read data
-            let data = self
-                .block_device
-                .read_offset(pblock_idx as usize * BLOCK_SIZE);
-            // log::trace!("[Read] Read block data - physical_block: {}, data_len: {}", pblock_idx, data.len());
-
-            // copy data to read buffer
-            read_buf[cursor..cursor + read_length].copy_from_slice(&data[..read_length]);
-
-            // update cursor and total bytes read
-            cursor += read_length;
-            total_bytes_read += read_length;
-            iblock += 1;
-        }
-
-        Ok(total_bytes_read)
+        Ok(read)
     }
 
     /// Write data to a file at a given offset
@@ -285,6 +215,11 @@ impl Ext4 {
     /// Returns:
     /// `Result<usize>` - number of bytes written
     pub fn write_at(&self, inode: u32, offset: usize, write_buf: &[u8]) -> Result<usize> {
+        self.write_at_u64(inode, offset as u64, write_buf)
+    }
+
+    /// Write at a 64-bit byte offset within the file.
+    pub fn write_at_u64(&self, inode: u32, offset: u64, write_buf: &[u8]) -> Result<usize> {
         // write buf is empty, return 0
         let mut write_buf_len = write_buf.len();
         if write_buf_len == 0 {
@@ -292,11 +227,20 @@ impl Ext4 {
             return Ok(0);
         }
 
+        let end = match offset.checked_add(write_buf_len as u64) {
+            Some(end) => end,
+            None => return_errno_with_message!(Errno::EFBIG, "File size too large"),
+        };
+        logical_block((end - 1) / BLOCK_SIZE as u64)?;
+
         // get the inode reference
         let mut inode_ref = self.get_inode_ref(inode);
 
         // Get the file size
         let file_size = inode_ref.inode.size();
+        if end > file_size && end > EXT4_MAX_FILE_SIZE {
+            return_errno_with_message!(Errno::EFBIG, "File size too large");
+        }
         log::trace!(
             "[Write] Starting write - inode: {}, offset: {}, size: {}, current file size: {}",
             inode,
@@ -306,16 +250,19 @@ impl Ext4 {
         );
 
         // Calculate the start and end block index
-        let iblock_start = offset / BLOCK_SIZE;
-        let iblock_last = (offset + write_buf_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        let total_blocks_needed = iblock_last - iblock_start;
+        let iblock_start = offset / BLOCK_SIZE as u64;
+        let iblock_last = end.div_ceil(BLOCK_SIZE as u64);
 
         // start block index
         let mut iblk_idx = iblock_start;
-        let ifile_blocks = (file_size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+        let ifile_blocks = file_size.div_ceil(BLOCK_SIZE as u64);
+
+        if iblock_start > ifile_blocks {
+            return_errno_with_message!(Errno::EINVAL, "Writing past the end block is unsupported");
+        }
 
         // Calculate the unaligned size
-        let unaligned = offset % BLOCK_SIZE;
+        let unaligned = (offset % BLOCK_SIZE as u64) as usize;
         if unaligned > 0 {
             log::trace!("[Alignment] Unaligned start: {} bytes", unaligned);
         }
@@ -329,11 +276,8 @@ impl Ext4 {
         let mut start_bgid = 0;
 
         // Pre-allocate blocks if needed
-        let blocks_to_allocate = if iblk_idx >= ifile_blocks as usize {
-            total_blocks_needed
-        } else {
-            max(0, total_blocks_needed - (ifile_blocks as usize - iblk_idx))
-        };
+        let blocks_to_allocate = usize::try_from(iblock_last.saturating_sub(ifile_blocks))
+            .expect("write block count does not fit usize");
 
         if blocks_to_allocate > 0 {
             log::trace!("[Pre-allocation] Allocating {} blocks", blocks_to_allocate);
@@ -351,30 +295,22 @@ impl Ext4 {
                 );
 
                 // Calculate new write size based on allocated blocks
-                let max_write_size = allocated_blocks.len() * BLOCK_SIZE;
-                let adjusted_write_size = if unaligned > 0 {
-                    // For unaligned writes, we need to account for the unaligned portion
-                    if allocated_blocks.len() > 0 {
-                        let first_block_available = BLOCK_SIZE - unaligned;
-                        let remaining_blocks_available = (allocated_blocks.len() - 1) * BLOCK_SIZE;
-                        first_block_available + remaining_blocks_available
-                    } else {
-                        0
-                    }
-                } else {
-                    max_write_size
-                };
+                let available_blocks = ifile_blocks
+                    .checked_add(allocated_blocks.len() as u64)
+                    .expect("write block range overflow");
+                let available_end = block_byte_offset(available_blocks);
+                let adjusted_write_size = available_end.saturating_sub(offset);
 
                 if adjusted_write_size == 0 {
                     log::error!("[Write] No space available for write after block allocation");
-                    return return_errno_with_message!(
+                    return_errno_with_message!(
                         Errno::ENOSPC,
                         "No blocks available for write"
                     );
                 }
 
                 // Update write size
-                write_buf_len = min(write_buf_len, adjusted_write_size);
+                write_buf_len = min(write_buf_len as u64, adjusted_write_size) as usize;
                 log::trace!(
                     "[Write] Adjusted write size from {} to {} bytes",
                     write_buf.len(),
@@ -385,33 +321,13 @@ impl Ext4 {
             new_blocks += allocated_blocks.len();
         }
 
-        // Verify we have enough blocks for the write
-        let required_blocks = (write_buf_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        let available_blocks = if iblk_idx >= ifile_blocks as usize {
-            new_blocks
-        } else {
-            (ifile_blocks as usize - iblk_idx) + new_blocks
-        };
-
-        if available_blocks < required_blocks {
-            log::error!(
-                "[Write] Not enough blocks available: required {}, available {}",
-                required_blocks,
-                available_blocks
-            );
-            return return_errno_with_message!(
-                Errno::ENOSPC,
-                "Not enough blocks available for write"
-            );
-        }
-
         // Unaligned write
         if unaligned > 0 && written < write_buf_len {
             let len = min(write_buf_len, BLOCK_SIZE - unaligned);
             log::trace!("[Unaligned Write] Writing {} bytes", len);
 
             // Get the physical block id
-            let pblock_idx = match self.get_pblock_idx(&inode_ref, iblk_idx as u32) {
+            let pblock_idx = match self.get_pblock_idx(&inode_ref, logical_block(iblk_idx)?) {
                 Ok(idx) => idx,
                 Err(e) => {
                     log::error!(
@@ -424,21 +340,14 @@ impl Ext4 {
             };
             total_blocks += 1;
 
-            let mut block = Block::load(&self.block_device, pblock_idx as usize * BLOCK_SIZE);
-
-            // Read existing data if needed
-            if unaligned > 0 || len < BLOCK_SIZE {
-                let existing_data = self
-                    .block_device
-                    .read_offset(pblock_idx as usize * BLOCK_SIZE);
-                block.data.copy_from_slice(&existing_data);
-            }
+            let block_offset = block_byte_offset(pblock_idx);
+            let mut block = Block::load_u64(&self.block_device, block_offset);
 
             block.write_offset(unaligned, &write_buf[..len], len);
 
             // Verify write
             block.sync_blk_to_disk(&self.block_device);
-            let verify_block = Block::load(&self.block_device, pblock_idx as usize * BLOCK_SIZE);
+            let verify_block = Block::load_u64(&self.block_device, block_offset);
             if verify_block.data[unaligned..unaligned + len] != write_buf[..len] {
                 log::error!(
                     "[Write] Verification failed for unaligned write at block {}",
@@ -457,14 +366,14 @@ impl Ext4 {
         let mut aligned_blocks = 0;
         log::info!(
             "[Aligned Write] Starting aligned writes for {} blocks",
-            (write_buf_len - written + BLOCK_SIZE - 1) / BLOCK_SIZE
+            (write_buf_len - written).div_ceil(BLOCK_SIZE)
         );
 
         while written < write_buf_len {
             aligned_blocks += 1;
 
             // Get the physical block id
-            let pblock_idx = match self.get_pblock_idx(&inode_ref, iblk_idx as u32) {
+            let pblock_idx = match self.get_pblock_idx(&inode_ref, logical_block(iblk_idx)?) {
                 Ok(idx) => idx,
                 Err(e) => {
                     log::error!(
@@ -477,21 +386,15 @@ impl Ext4 {
             };
             total_blocks += 1;
 
-            let block_offset = pblock_idx as usize * BLOCK_SIZE;
-            let mut block = Block::load(&self.block_device, block_offset);
+            let block_offset = block_byte_offset(pblock_idx);
+            let mut block = Block::load_u64(&self.block_device, block_offset);
             let write_size = min(BLOCK_SIZE, write_buf_len - written);
-
-            // For partial block writes, read existing data first
-            if write_size < BLOCK_SIZE {
-                let existing_data = self.block_device.read_offset(block_offset);
-                block.data.copy_from_slice(&existing_data);
-            }
 
             block.write_offset(0, &write_buf[written..written + write_size], write_size);
 
             // Verify write
             block.sync_blk_to_disk(&self.block_device);
-            let verify_block = Block::load(&self.block_device, block_offset);
+            let verify_block = Block::load_u64(&self.block_device, block_offset);
             if verify_block.data[..write_size] != write_buf[written..written + write_size] {
                 log::error!(
                     "[Write] Verification failed for aligned write at block {}",
@@ -515,29 +418,22 @@ impl Ext4 {
         }
 
         // Update file size if necessary
-        let new_size = offset + written;
-        if new_size > file_size as usize {
+        let new_size = offset
+            .checked_add(written as u64)
+            .expect("validated write range");
+        if new_size > file_size {
             log::trace!(
                 "[Write] Updating file size from {} to {}",
                 file_size,
                 new_size
             );
 
-            // Verify the new size is valid
-            if new_size > EXT4_MAX_FILE_SIZE as usize {
-                log::error!(
-                    "[Write] New file size {} exceeds maximum allowed size",
-                    new_size
-                );
-                return return_errno_with_message!(Errno::EFBIG, "File size too large");
-            }
-
-            inode_ref.inode.set_size(new_size as u64);
+            inode_ref.inode.set_size(new_size);
             self.write_back_inode(&mut inode_ref);
 
             // Verify file size update
             let verify_inode = self.get_inode_ref(inode);
-            if verify_inode.inode.size() != new_size as u64 {
+            if verify_inode.inode.size() != new_size {
                 log::error!(
                     "[Write] File size update verification failed: expected {}, got {}",
                     new_size,
@@ -619,11 +515,9 @@ impl Ext4 {
         }
 
         let block_size = BLOCK_SIZE as u64;
-        let new_blocks_cnt = ((new_size + block_size - 1) / block_size) as u32;
-        let old_blocks_cnt = ((old_size + block_size - 1) / block_size) as u32;
-        let diff_blocks_cnt = old_blocks_cnt - new_blocks_cnt;
-
-        if diff_blocks_cnt > 0 {
+        let new_blocks_cnt = logical_block(new_size.div_ceil(block_size))?;
+        let old_blocks_cnt = old_size.div_ceil(block_size);
+        if old_blocks_cnt > u64::from(new_blocks_cnt) {
             self.extent_remove_space(inode_ref, new_blocks_cnt, EXT_MAX_BLOCKS)?;
         }
 

@@ -10,6 +10,9 @@ pub mod utils;
 pub use prelude::*;
 pub use utils::*;
 
+mod checked;
+pub use checked::{CheckedError, CheckedExt4, FallibleBlockDevice, WritableBlockDevice};
+
 mod ext4_defs;
 mod ext4_impls;
 
@@ -18,3 +21,6 @@ pub mod simple_interface;
 
 pub use fuse_interface::*;
 pub use simple_interface::*;
+
+#[cfg(test)]
+mod disk_offset_tests;

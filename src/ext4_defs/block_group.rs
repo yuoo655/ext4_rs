@@ -34,22 +34,31 @@ pub struct Ext4BlockGroup {
 }
 
 impl Ext4BlockGroup {
+    fn descriptor_location(super_block: &Ext4Superblock, group: usize) -> (u64, usize, usize) {
+        let desc_size = usize::from(super_block.desc_size());
+        let descs_per_block = BLOCK_SIZE / desc_size;
+        let block = u64::from(super_block.first_data_block)
+            .checked_add((group / descs_per_block) as u64)
+            .and_then(|block| block.checked_add(1))
+            .expect("group descriptor block overflow");
+        (
+            block_byte_offset(block),
+            (group % descs_per_block) * desc_size,
+            min(desc_size, size_of::<Self>()),
+        )
+    }
+
     /// Load the block group descriptor from the disk.
     pub fn load_new(
         block_device: &Arc<dyn BlockDevice>,
         super_block: &Ext4Superblock,
         block_group_idx: usize,
     ) -> Self {
-        let dsc_cnt = BLOCK_SIZE / super_block.desc_size as usize;
-        let dsc_id = block_group_idx / dsc_cnt;
-        let first_data_block = super_block.first_data_block;
-        let block_id = first_data_block as usize + dsc_id + 1;
-        let offset = (block_group_idx % dsc_cnt) * super_block.desc_size as usize;
-
-        let ext4block = Block::load(block_device, block_id * BLOCK_SIZE);
-        let bg: Ext4BlockGroup = ext4block.read_offset_as(offset);
-
-        bg
+        let (block_offset, offset, len) = Self::descriptor_location(super_block, block_group_idx);
+        let ext4block = Block::load_u64(block_device, block_offset);
+        let mut bytes = [0; size_of::<Self>()];
+        bytes[..len].copy_from_slice(&ext4block.data[offset..offset + len]);
+        unsafe { bytes.as_ptr().cast::<Self>().read_unaligned() }
     }
 }
 
@@ -123,7 +132,12 @@ impl Ext4BlockGroup {
 
     /// Get the block number of the inode table for this block group.
     pub fn get_inode_table_blk_num(&self) -> u32 {
-        ((self.inode_table_first_block_hi as u64) << 32) as u32 | self.inode_table_first_block_lo
+        u32::try_from(self.get_inode_table_blk_num_u64())
+            .expect("inode table block does not fit u32")
+    }
+
+    pub fn get_inode_table_blk_num_u64(&self) -> u64 {
+        (u64::from(self.inode_table_first_block_hi) << 32) | u64::from(self.inode_table_first_block_lo)
     }
 }
 
@@ -171,16 +185,13 @@ impl Ext4BlockGroup {
         bgid: usize,
         super_block: &Ext4Superblock,
     ) {
-        let dsc_cnt = BLOCK_SIZE / super_block.desc_size as usize;
-        let dsc_id = bgid / dsc_cnt;
-        let first_data_block = super_block.first_data_block;
-        let block_id = first_data_block as usize + dsc_id + 1;
-        let offset = (bgid % dsc_cnt) * super_block.desc_size as usize;
+        let (block_offset, offset, len) = Self::descriptor_location(super_block, bgid);
+        let disk_offset = block_offset
+            .checked_add(offset as u64)
+            .expect("group descriptor byte offset overflow");
 
-        let data = unsafe {
-            core::slice::from_raw_parts(self as *const _ as *const u8, size_of::<Ext4BlockGroup>())
-        };
-        block_device.write_offset(block_id * BLOCK_SIZE + offset, data);
+        let data = unsafe { core::slice::from_raw_parts(self as *const _ as *const u8, len) };
+        block_device.write_offset_u64(disk_offset, data);
     }
 
     /// Set the checksum of the block group descriptor.
