@@ -10,6 +10,9 @@ pub mod utils;
 pub use prelude::*;
 pub use utils::*;
 
+mod checked;
+pub use checked::{CheckedError, CheckedExt4, FallibleBlockDevice, WritableBlockDevice};
+
 mod ext4_defs;
 mod ext4_impls;
 
